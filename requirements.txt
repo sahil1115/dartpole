@@ -33,6 +33,9 @@ psutil>=5.9
 # --- Bill Analysis & Forecasting ---
 python-dateutil>=2.9               # date candidate parsing in bills.py
 
+# --- Convert to PPT ---
+python-pptx>=1.0                   # .pptx generation with native charts (ppt.py)
+
 # ------------------------------------------------------------------
 # System (non-pip) prerequisites:
 #   * Ollama          - https://ollama.com (local LLM server, must be on PATH)

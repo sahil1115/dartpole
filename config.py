@@ -121,6 +121,62 @@ DATE CANDIDATES:
 
 Decide: is this a bill/invoice/statement requiring payment? Who is the vendor? What spending category does it belong to? Which candidate is the total amount due? Which candidate is the due date? Which candidate is the issue or statement date?"""
 
+# --- Convert to PPT ---
+# The whole PDF is read in order, section by section (two model calls each:
+# slides, then charts). A section is sized like INSIGHTS_CONTEXT_CHARS so the
+# text, the prompt, and a JSON answer all fit inside OLLAMA_NUM_CTX.
+PPT_SECTION_CHARS = 6000
+# Each section costs ~1-2 minutes of local generation, so a very long PDF is
+# capped rather than left running for an hour. The deck's title slide says
+# how much of the document it covers when this cap is hit.
+PPT_MAX_SECTIONS = 12
+# Below this much text the PDF is treated as empty / scanned without OCR.
+PPT_MIN_TEXT_CHARS = 200
+PPT_MAX_SLIDES_PER_SECTION = 5
+PPT_MAX_CHARTS_PER_SECTION = 3
+PPT_MAX_BULLETS = 5
+PPT_MAX_BULLETS_WITH_CHART = 4
+PPT_MAX_CHART_CATEGORIES = 12
+PPT_MAX_CHART_SERIES = 4
+PPT_MAX_PIE_SLICES = 6
+PPT_SECTION_PROMPT = """You are turning part {part} of {total} of the document "{document_name}" into presentation slides.
+
+Rules:
+- Use ONLY information stated in the TEXT below. Never add outside knowledge, never guess, and never invent facts, names, or numbers.
+- Make 1 to {max_slides} slides, in the order the topics appear. Cover every topic in this part, including the last one; combine short related points into one slide so nothing is left out.
+- Each slide has a short, specific title (at most 8 words) and 2 to 5 bullet points. Each bullet is one short phrase of at most 15 words. Never write paragraphs.
+- Where the text lists many figures (such as a table), summarize what they show instead of repeating every value; the figures will be charted separately.
+- Skip page headers, footers, page numbers, and tables of contents.
+
+TEXT:
+{section_text}"""
+# A separate, single-purpose call per section: a small local model asked to
+# write slides AND extract chart data in one answer reliably skips charts.
+PPT_CHART_PROMPT = """Find every set of numbers in the TEXT below that is worth showing as a chart. Look in tables and in sentences (for example "sales were 120 in 2022 and 150 in 2023").
+
+For each one:
+- type: "bar" to compare categories, "line" for values over time (years, quarters, months), "pie" for parts of one whole such as a percentage split (at most 6 parts).
+- title: a short chart title naming what is measured, with its unit.
+- categories: the labels, as written in the text.
+- series: one or more named series; each has exactly one value per category, copied exactly as written in the text.
+
+Only use numbers written in the TEXT. Never calculate, estimate, or invent a value. Each chart needs at least 2 categories. If there is no such data, return an empty list.
+
+TEXT:
+{section_text}"""
+PPT_OUTLINE_PROMPT = """Below are the slide titles and bullet points of a presentation made from the document "{document_name}".
+
+Write:
+- deck_title: a short presentation title (at most 10 words) that names what the document is about.
+- subtitle: one short line (at most 14 words) describing what the document covers.
+- agenda: 3 to 6 short agenda items (at most 6 words each) that group the slides, in slide order.
+- takeaways: 3 to 5 key takeaways (at most 18 words each).
+
+Use only information in the slides below. Do not add anything new.
+
+SLIDES:
+{slides}"""
+
 # --- API Server ---
 API_HOST = "localhost"
 API_PORT = 5000
