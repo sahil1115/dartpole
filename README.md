@@ -16,6 +16,7 @@
 - **Any Ollama model** — the header model picker lists every model you've pulled (name + size).
 - **Corpus Insights** — a one-click executive summary of the whole indexed folder plus a key-entities list (people, organizations, dates, amounts, and more), generated locally and cached for the session.
 - **Bill Analysis & Forecasting** — index a folder of bills or invoices and DartPole automatically offers a **Bills** tab: vendor, category, amount, and due date pulled out per document, with a spend-by-category breakdown and a due-in-30-days forecast. Amounts and dates are found by exact text matching first — the model only picks which one is which, and every unmatched value is flagged for you to check rather than presented as fact.
+- **Convert to PPT** — every indexed PDF gets a **Convert to PPT** button. DartPole reads the whole document with the loaded model and builds a 16:9 PowerPoint deck (title, agenda, content slides with short bullets, key takeaways), turning tables and figures into native, editable bar / line / pie charts. Every chart value must match a number that's actually written in the PDF, or the chart is left out.
 
 ---
 
@@ -62,7 +63,7 @@ All nine themes are available from the header theme picker. Each pairs a tinted 
 ```
 main.py            UI + API dispatcher (Werkzeug), serves the static frontend
 api_server.py      Flask API: /initialize, /models, /select_model, /query,
-                   /insights, /bills/*, /documents, /status, /browse-folder,
+                   /insights, /bills/*, /ppt/*, /documents, /status, /browse-folder,
                    /list-folder, /stats/{cpu,ram,disk}, /cleanup, /shutdown
 llm_manager.py     Embeddings (HuggingFace), Chroma vector store, Ollama RAG chain
 insights.py        Corpus-level executive summary + key entities, generated
@@ -70,6 +71,9 @@ insights.py        Corpus-level executive summary + key entities, generated
 bills.py           Bill extraction: regex/dateutil candidates for amounts
                    and dates, LLM picks between them (never invents a value),
                    plus the category/forecast aggregation
+ppt.py             Convert to PPT: reads a PDF section by section (slides call
+                   + chart-data call each), verifies every chart value against
+                   the source text, renders the deck with python-pptx
 config.py          All tunables (APP_NAME, models, chunking, ports, prompts)
 document_processing/   PDF / DOCX / TXT / MD extraction, OCR, chunking
 index.html         Single-screen shell (3 stages)
@@ -107,6 +111,7 @@ The UI opens automatically at **http://localhost:8000** (API under `/api`). Opti
 3. Pick a pulled **Ollama model** from the header, then ask away. Answers cite their sources; click a citation chip or a Sources card to focus it. **Export** downloads the conversation.
 4. Switch to the **Insights** tab (or click a document) for a folder-wide executive summary and key entities.
 5. If a **Bills** tab appears, click **Scan for bills** for a category breakdown and a due-in-30-days forecast — click any cell to correct it.
+6. Click **Convert to PPT** under any PDF in the Documents panel. A progress bar shows each part of the document being turned into slides; the `.pptx` downloads automatically when it's ready (and stays downloadable from the same row). Generation takes roughly 1–2 minutes per ~6,000 characters of text; very long PDFs are capped at 12 parts and the title slide says how much of the document the deck covers. Scanned PDFs need Tesseract + Poppler installed (then **Re-index**) so there's text to read.
 
 Header actions: **Cleanup** resets the session and clears the vector store; **Shutdown** terminates the server. The vector store is session-only — cleared on startup and shutdown, so document data never accumulates on disk.
 
