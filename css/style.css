@@ -240,6 +240,18 @@ button, select, input, textarea { font-family: inherit; }
 .doc-row .dot { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 .doc-row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .doc-row .pages { font-size: 10.5px; color: var(--tm); }
+.doc-row { flex-wrap: wrap; row-gap: 6px; }
+.doc-ppt { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-left: 18px; cursor: default; }
+.ppt-btn {
+  font-size: 11px; font-weight: 700; color: var(--at); background: var(--as);
+  border: none; border-radius: 999px; padding: 4px 11px; cursor: pointer;
+}
+.ppt-btn:hover:not(:disabled) { opacity: .85; }
+.ppt-btn:disabled { opacity: .45; cursor: default; }
+.ppt-bar { flex-basis: 100%; height: 5px; border-radius: 3px; background: var(--bd); overflow: hidden; }
+.ppt-bar-fill { height: 100%; border-radius: 3px; background: var(--ac); transition: width .4s ease; }
+.ppt-label { font-size: 10.5px; color: var(--tm); }
+.ppt-error { flex-basis: 100%; font-size: 11px; line-height: 1.4; color: var(--dg); }
 
 .docs-actions { display: flex; gap: 8px; }
 .btn-soft, .btn-outline {

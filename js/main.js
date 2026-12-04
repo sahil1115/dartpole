@@ -59,7 +59,11 @@ const state = {
   billsRecords: [],
   billsForecast: null,
   billsCategories: [],
-  billsPollTimer: null
+  billsPollTimer: null,
+  docs: [],                  // last /documents list, re-rendered when PPT state changes
+  ppt: { job_status: 'idle' }, // GET /ppt payload: job_status, source, stage, done, total, error, note, filename, slide_count
+  pptPollTimer: null,
+  pptAutoDownload: false     // download as soon as a job started from this page finishes
 };
 
 let statsTimer = null;
@@ -295,24 +299,137 @@ async function loadDocuments() {
     state.docCount = data.unique_source_count || 0;
     state.chunks = data.total_chunk_count || 0;
     $('docsPath').textContent = data.active_directory || state.folder || '';
-    const wrap = $('docRows');
-    wrap.innerHTML = '';
-    (data.documents || []).forEach(d => {
-      const ext = (d.source.split('.').pop() || '').toLowerCase();
-      const type = ext === 'pdf' ? 'pdf' : (ext === 'docx' || ext === 'doc') ? 'doc' : ext === 'md' ? 'md' : 'txt';
-      const row = el('div', 'doc-row');
-      const dot = el('span', 'dot'); dot.style.background = DOT[type];
-      row.appendChild(dot);
-      row.appendChild(el('span', 'name', d.source));
-      const pages = (d.pages && d.pages !== 'N/A') ? d.pages.split(',').length : (d.chunk_count || 0);
-      row.appendChild(el('span', 'pages', `${pages} p`));
-      row.title = d.full_path || d.source;
-      row.addEventListener('click', () => switchCenterTab('insights'));
-      wrap.appendChild(row);
-    });
+    state.docs = data.documents || [];
+    renderDocRows();
     renderDocsBadge();
     renderFooter();
   } catch (e) {}
+}
+
+function renderDocRows() {
+  const wrap = $('docRows');
+  wrap.innerHTML = '';
+  state.docs.forEach(d => {
+    const ext = (d.source.split('.').pop() || '').toLowerCase();
+    const type = ext === 'pdf' ? 'pdf' : (ext === 'docx' || ext === 'doc') ? 'doc' : ext === 'md' ? 'md' : 'txt';
+    const row = el('div', 'doc-row');
+    const dot = el('span', 'dot'); dot.style.background = DOT[type];
+    row.appendChild(dot);
+    row.appendChild(el('span', 'name', d.source));
+    const pages = (d.pages && d.pages !== 'N/A') ? d.pages.split(',').length : (d.chunk_count || 0);
+    row.appendChild(el('span', 'pages', `${pages} p`));
+    row.title = d.full_path || d.source;
+    row.addEventListener('click', () => switchCenterTab('insights'));
+    if (type === 'pdf') row.appendChild(renderPptControls(d.full_path));
+    wrap.appendChild(row);
+  });
+}
+
+/* ----------------------------- Convert to PPT ----------------------------- */
+function pptProgress(job) {
+  const total = job.total || 0;
+  if (job.stage === 'writing' && total) {
+    return { pct: 5 + 85 * (job.done || 0) / total, label: `Writing slides · part ${Math.min(Math.floor(job.done || 0) + 1, total)} of ${total}` };
+  }
+  if (job.stage === 'outlining') return { pct: 92, label: 'Writing title, agenda & summary…' };
+  if (job.stage === 'building') return { pct: 97, label: 'Building .pptx…' };
+  return { pct: 3, label: 'Reading document…' };
+}
+
+function renderPptControls(source) {
+  const box = el('div', 'doc-ppt');
+  box.addEventListener('click', (e) => e.stopPropagation());  // don't trigger the row's Insights click
+  const job = state.ppt;
+  const mine = job.source === source;
+
+  if (mine && job.job_status === 'running') {
+    const { pct, label } = pptProgress(job);
+    const bar = el('div', 'ppt-bar');
+    const fill = el('div', 'ppt-bar-fill');
+    fill.style.width = `${Math.round(pct)}%`;
+    bar.appendChild(fill);
+    box.appendChild(bar);
+    box.appendChild(el('div', 'ppt-label', label));
+    return box;
+  }
+  if (mine && job.job_status === 'done') {
+    const btn = el('button', 'ppt-btn', 'Download .pptx');
+    btn.addEventListener('click', downloadPpt);
+    box.appendChild(btn);
+    const info = el('span', 'ppt-label', `${job.slide_count} slides${job.note ? ' · partial' : ''}`);
+    if (job.note) info.title = job.note;
+    box.appendChild(info);
+    return box;
+  }
+  if (mine && job.job_status === 'error') {
+    box.appendChild(el('div', 'ppt-error', job.error || 'Could not create the presentation.'));
+  }
+
+  const busy = state.ppt.job_status === 'running';
+  const btn = el('button', 'ppt-btn', mine && job.job_status === 'error' ? 'Retry' : 'Convert to PPT');
+  btn.disabled = busy || !state.modelLoaded;
+  btn.title = !state.modelLoaded ? 'Select a model first'
+    : busy ? 'Another presentation is being generated'
+    : 'Create a PowerPoint deck from this PDF';
+  btn.addEventListener('click', () => startPpt(source));
+  box.appendChild(btn);
+  return box;
+}
+
+function stopPptPolling() {
+  if (state.pptPollTimer) { clearInterval(state.pptPollTimer); state.pptPollTimer = null; }
+}
+
+async function fetchPptStatus() {
+  try {
+    const res = await fetch(`${API_URL}/ppt`);
+    const data = await res.json();
+    if (!res.ok || data.status !== 'success') return;
+    state.ppt = data;
+    if (data.job_status === 'running') {
+      if (!state.pptPollTimer) state.pptPollTimer = setInterval(fetchPptStatus, 1500);
+    } else {
+      stopPptPolling();
+      if (state.pptAutoDownload && data.job_status === 'done') {
+        state.pptAutoDownload = false;
+        setFooter(`Presentation ready — ${data.filename}`);
+        downloadPpt();
+      } else if (state.pptAutoDownload && data.job_status === 'error') {
+        state.pptAutoDownload = false;
+        setFooter(`Presentation failed: ${data.error}`);
+      }
+    }
+  } catch (e) {
+    // leave last known state; the next poll will retry
+  }
+  renderDocRows();
+}
+
+async function startPpt(source) {
+  state.ppt = { job_status: 'running', source, stage: 'reading', done: 0, total: 0 };
+  renderDocRows();
+  try {
+    const res = await fetch(`${API_URL}/ppt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source })
+    });
+    const data = await res.json();
+    if (!res.ok || data.status !== 'success') throw new Error(data.message || 'Could not start.');
+    state.pptAutoDownload = true;
+    setFooter(`Generating a presentation from ${baseName(source)}…`);
+    fetchPptStatus();
+  } catch (e) {
+    state.ppt = { job_status: 'error', source, error: e.message };
+    renderDocRows();
+  }
+}
+
+function downloadPpt() {
+  const a = document.createElement('a');
+  a.href = `${API_URL}/ppt/download`;
+  a.download = state.ppt.filename || 'presentation.pptx';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
 }
 
 /* ----------------------------- Chat ----------------------------- */
@@ -841,6 +958,9 @@ async function doInitialize() {
   state.billsRecords = [];
   state.billsForecast = null;
   stopBillsPolling();
+  state.ppt = { job_status: 'idle' };
+  state.pptAutoDownload = false;
+  stopPptPolling();
   showStage('indexing');
   renderIndexFiles();
   try {
@@ -881,6 +1001,7 @@ async function enterReady() {
   renderSources();
   renderCenterTabs();
   if (state.billsDetected) fetchBillsStatus();
+  fetchPptStatus();
 }
 
 async function loadModel(name) {
@@ -915,6 +1036,7 @@ async function loadModel(name) {
     renderChat();
     renderFooter();
     renderSteps();
+    fetchPptStatus();
     $('indexH').textContent = 'Building your local index…';
   }
 }
@@ -974,6 +1096,10 @@ async function doCleanup(toFresh) {
   state.billsRecords = [];
   state.billsForecast = null;
   stopBillsPolling();
+  state.ppt = { job_status: 'idle' };
+  state.pptAutoDownload = false;
+  stopPptPolling();
+  state.docs = [];
   $('exportBtn').disabled = true;
   $('docRows').innerHTML = '';
   renderChat();
