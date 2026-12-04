@@ -13,17 +13,19 @@ import shutil
 import time
 # import random # Not explicitly used in restored logic, but was present
 import gc
+import io
 import psutil
 from datetime import date
-from flask import Flask, request, jsonify, make_response
+from flask import Flask, request, jsonify, make_response, send_file
 from langchain_community.vectorstores import Chroma # Assuming Chroma is still used directly here
-from threading import Thread # Used for shutdown and the bills background scan
+from threading import Thread # Used for shutdown and the bills / PPT background jobs
 import config # Assuming config.py is in the same directory or accessible
 # Ensure document_processing.core_processor and llm_manager are found
 from document_processing.core_processor import DocumentProcessor
 from llm_manager import LLMManager, get_shared_embeddings
 import insights
 import bills
+import ppt
 
 # MODIFIED: Added Tkinter imports
 try:
@@ -54,7 +56,8 @@ app_state = {
     "insights": None, # Cached {summary, entities, ...} for the active session
     "insights_generating": False, # Guards concurrent /insights calls
     "bills_job": None, # {status, done, total, current_file, records, error} for /bills/scan
-    "bills_detected": False # Cheap regex pre-scan result: does this corpus look bill-like?
+    "bills_detected": False, # Cheap regex pre-scan result: does this corpus look bill-like?
+    "ppt_job": None # {status, source, stage, done, total, error, note, filename, slide_count, pptx} for /ppt
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -127,6 +130,26 @@ def _run_bills_scan(job, llm_client, vector_store, sources):
         job["current_file"] = None
 
 
+def _run_ppt_job(job, llm_client, vector_store, source):
+    """Background worker for POST /ppt: two model calls per document section
+    make this minutes long, like the bills scan. Progress reaches GET /api/ppt
+    by mutating `job` in place. The finished deck stays in memory only (never
+    written to disk), same as the session-only vector store.
+    """
+    try:
+        data, info = ppt.generate_deck(llm_client, vector_store, source, progress=job.update)
+        job.update(pptx=data, **info)  # bytes in place before status flips to done
+        job["status"] = "done"
+        logger.info(f"PPT ready for '{source}': {info['slide_count']} slides.")
+    except ppt.PptError as e:
+        job["error"] = str(e)
+        job["status"] = "error"
+    except Exception as e:
+        logger.error(f"PPT generation failed for '{source}': {e}", exc_info=True)
+        job["error"] = f"Could not create the presentation: {e}"
+        job["status"] = "error"
+
+
 def create_api_app():
     """Creates the Flask API application."""
     # No CORS: the UI is served same-origin (DispatcherMiddleware mounts this API
@@ -148,6 +171,12 @@ def create_api_app():
         # models, or cleaning up while it runs would tear those out from under
         # the background thread.
         job = app_state.get("bills_job")
+        return bool(job and job.get("status") == "running")
+
+    def _ppt_job_running():
+        # Same reason as _bills_scan_running(): the thread holds the current
+        # llm_client and vector_store.
+        job = app_state.get("ppt_job")
         return bool(job and job.get("status") == "running")
 
 
@@ -172,6 +201,7 @@ def create_api_app():
         app_state["active_documents_directory"] = None
         app_state["insights"] = None
         app_state["bills_job"] = None
+        app_state["ppt_job"] = None
         # app_state["is_processing"] = False; # Caller should manage this
 
         if config.CLEAR_VECTOR_STORE_ON_CLEANUP and os.path.exists(config.VECTOR_STORE_DIR):
@@ -222,6 +252,8 @@ def create_api_app():
             return make_response(jsonify({"status": "error", "message": "Busy with another task."}), 409)
         if _bills_scan_running():
             return make_response(jsonify({"status": "error", "message": "A bills scan is running. Wait for it to finish first."}), 409)
+        if _ppt_job_running():
+            return make_response(jsonify({"status": "error", "message": "A presentation is being generated. Wait for it to finish first."}), 409)
 
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -247,6 +279,7 @@ def create_api_app():
         app_state["selected_ollama_model"] = None
         app_state["insights"] = None
         app_state["bills_job"] = None
+        app_state["ppt_job"] = None
         app_state["bills_detected"] = False
 
         vector_store_path = config.VECTOR_STORE_DIR
@@ -372,6 +405,8 @@ def create_api_app():
             return make_response(jsonify({"status": "error", "message": "Busy with another task."}), 409)
         if _bills_scan_running():
             return make_response(jsonify({"status": "error", "message": "A bills scan is running. Wait for it to finish first."}), 409)
+        if _ppt_job_running():
+            return make_response(jsonify({"status": "error", "message": "A presentation is being generated. Wait for it to finish first."}), 409)
         if not app_state["docs_processed"]:
             return make_response(jsonify({"status": "error", "message": "Initialize System (process documents) first."}), 400)
 
@@ -407,6 +442,7 @@ def create_api_app():
             app_state["selected_ollama_model"] = selected_model
             app_state["insights"] = None
             app_state["bills_job"] = None
+            app_state["ppt_job"] = None
             
             logger.info(f"LLM '{selected_model}' and QA Chain initialized successfully.")
             return jsonify({"status": "success", "message": f"System ready. Model: {selected_model}."})
@@ -620,6 +656,54 @@ def create_api_app():
         if len(job["records"]) == before:
             return make_response(jsonify({"status": "error", "message": f"No bill record with id '{record_id}'."}), 404)
         return jsonify({"status": "success", "message": "Bill record removed."})
+
+    @api_instance.route('/ppt', methods=['POST'])
+    def start_ppt():
+        if app_state["is_processing"]:
+            return make_response(jsonify({"status": "error", "message": "Busy with another task."}), 409)
+        if _ppt_job_running():
+            return make_response(jsonify({"status": "error", "message": "A presentation is already being generated."}), 409)
+
+        llm_manager = get_llm_manager()
+        if not llm_manager or not app_state["is_initialized"]:
+            msg = "System not ready. " + ("Please select a model." if app_state["docs_processed"] else "Please initialize and select a model.")
+            return make_response(jsonify({"status": "error", "message": msg}), 400)
+
+        data = request.get_json(silent=True)
+        source = data.get('source') if isinstance(data, dict) else None
+        if not isinstance(source, str) or not source.lower().endswith('.pdf'):
+            return make_response(jsonify({"status": "error", "message": "Request must name an indexed PDF in 'source'."}), 400)
+        if not llm_manager.vector_store.get(where={"source": source}, limit=1, include=[]).get('ids'):
+            return make_response(jsonify({"status": "error", "message": f"'{os.path.basename(source)}' is not in the current index."}), 404)
+
+        job = {"status": "running", "source": source, "stage": "reading", "done": 0, "total": 0,
+               "error": None, "note": "", "slide_count": 0, "pptx": None,
+               "filename": os.path.splitext(os.path.basename(source))[0] + ".pptx"}
+        app_state["ppt_job"] = job
+        Thread(target=_run_ppt_job, args=(job, llm_manager.llm_client, llm_manager.vector_store, source), daemon=True).start()
+        logger.info(f"PPT generation started for '{source}'.")
+        return jsonify({"status": "success", "message": f"Generating a presentation from '{os.path.basename(source)}'."})
+
+    @api_instance.route('/ppt', methods=['GET'])
+    def get_ppt_status():
+        job = app_state.get("ppt_job") or {}
+        return jsonify({
+            "status": "success",
+            "job_status": job.get("status", "idle"),
+            **{k: job.get(k) for k in ("source", "stage", "done", "total", "error", "note", "filename", "slide_count")},
+        })
+
+    @api_instance.route('/ppt/download', methods=['GET'])
+    def download_ppt():
+        job = app_state.get("ppt_job")
+        if not job or job.get("status") != "done":
+            return make_response(jsonify({"status": "error", "message": "No finished presentation to download."}), 404)
+        return send_file(
+            io.BytesIO(job["pptx"]),
+            mimetype="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            as_attachment=True,
+            download_name=job["filename"],
+        )
 
     @api_instance.route('/documents', methods=['GET'])
     def get_documents_list_from_store():
@@ -839,6 +923,8 @@ def create_api_app():
             return make_response(jsonify({"status": "error", "message": "Busy with another task, cannot cleanup."}), 409)
         if _bills_scan_running():
             return make_response(jsonify({"status": "error", "message": "A bills scan is running. Wait for it to finish first."}), 409)
+        if _ppt_job_running():
+            return make_response(jsonify({"status": "error", "message": "A presentation is being generated. Wait for it to finish first."}), 409)
 
         app_state["is_processing"] = True
         try:
